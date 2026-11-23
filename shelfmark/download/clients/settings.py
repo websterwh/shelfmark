@@ -815,7 +815,10 @@ def prowlarr_clients_settings() -> list[SettingsField]:
         TextField(
             key="TRANSMISSION_URL",
             label="Transmission URL",
-            description="URL of your Transmission instance (use https:// for TLS)",
+            description=(
+                "URL of your Transmission instance (use https:// for TLS). Without a port, "
+                "https uses 443 and http uses 9091, so add :9091 to an https URL served on 9091"
+            ),
             placeholder="http://transmission:9091",
             show_when={"field": "PROWLARR_TORRENT_CLIENT", "value": "transmission"},
         ),
@@ -1118,6 +1121,23 @@ def prowlarr_clients_settings() -> list[SettingsField]:
             default=STALL_TIMEOUT_DEFAULT_MINUTES,
             min_value=STALL_TIMEOUT_MIN_MINUTES,
             max_value=STALL_TIMEOUT_MAX_MINUTES,
+            show_when={"field": "PROWLARR_TORRENT_CLIENT", "notEmpty": True},
+        ),
+        NumberField(
+            key="STALE_TORRENT_HOURS",
+            label="Remove dead torrents after (hours)",
+            description=(
+                "Remove a torrent Shelfmark added when it is stalled or cannot fetch its "
+                "metadata, has had no activity for this many hours, and no running download "
+                "owns it. Its partial data goes with it. Only torrents Shelfmark itself added "
+                "are ever considered, whatever category they are in; torrents still "
+                "downloading, queued, or finished are never touched. 3 to 72 hours (a value "
+                "outside that is held to it); 0 keeps them. Checked every 15 minutes, "
+                "independent of the Hardcover sync; only qBittorrent is supported."
+            ),
+            default=6,
+            min_value=0,
+            max_value=72,
             show_when={"field": "PROWLARR_TORRENT_CLIENT", "notEmpty": True},
         ),
         # --- Usenet Client Selection ---

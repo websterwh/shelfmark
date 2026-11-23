@@ -384,7 +384,7 @@ class TestActivityRoutes:
             main_module.backend.book_queue.update_status(task_id, QueueStatus.COMPLETE)
             with (
                 patch.object(main_module, "get_auth_mode", return_value="builtin"),
-                patch.object(main_module, "send_file", side_effect=failure),
+                patch("shelfmark.core.queue_routes.send_file", side_effect=failure),
             ):
                 response = client.get(f"/api/localdownload?id={task_id}")
         finally:
@@ -1404,7 +1404,8 @@ class TestActivityRoutes:
         assert response.status_code == 200
         assert "stale-active-task" in response.json["status"]["error"]
         assert (
-            response.json["status"]["error"]["stale-active-task"]["status_message"] == "Interrupted"
+            response.json["status"]["error"]["stale-active-task"]["status_message"]
+            == "Interrupted by a restart. Use Retry to run it again."
         )
 
     def test_snapshot_preserves_retry_for_stale_active_requested_download(
@@ -1453,7 +1454,9 @@ class TestActivityRoutes:
 
         assert response.status_code == 200
         viewer_id = public_download_id(task_id)
-        assert response.json["status"]["error"][viewer_id]["status_message"] == "Interrupted"
+        assert response.json["status"]["error"][viewer_id]["status_message"].startswith(
+            "Interrupted by a restart"
+        )
         assert response.json["status"]["error"][viewer_id]["retry_available"] is True
 
     def test_snapshot_includes_retry_available_for_live_terminal_downloads(
@@ -1661,7 +1664,7 @@ class TestActivityRoutes:
             viewer_scope=f"user:{user['id']}",
         )
 
-        main_module._record_download_queued(
+        main_module.backend.book_queue._queue_hook(
             "task-reused-1",
             SimpleNamespace(
                 user_id=user["id"],

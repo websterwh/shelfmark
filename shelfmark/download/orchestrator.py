@@ -673,8 +673,14 @@ def retry_persisted_download(
     *,
     final_status: object,
     priority: int = -10,
+    allow_request_linked: bool = False,
 ) -> tuple[bool, str | None]:
-    """Retry a persisted download row after the in-memory task has been lost."""
+    """Retry a persisted download row after the in-memory task has been lost.
+
+    A request-linked download that failed is normally retried from its request, since the
+    request decides what to fetch next. ``allow_request_linked`` queues it anyway, for work
+    that is already done and only needs importing (a finished folder an interrupted run left).
+    """
     task = _restore_task_from_retry_payload(payload)
     if task is None:
         return False, "Download cannot be retried"
@@ -692,15 +698,21 @@ def retry_persisted_download(
     if normalized_status in {"active", "cancelled"} and not has_fresh_retry_context:
         return False, "Download cannot be retried"
 
-    if task.request_id is not None and normalized_status == "error" and not has_staged_retry_source:
+    if (
+        task.request_id is not None
+        and normalized_status == "error"
+        and not has_staged_retry_source
+        and not allow_request_linked
+    ):
         return False, "Request-linked downloads must be retried from requests"
 
     if (
-        task.request_id is None
+        (task.request_id is None or allow_request_linked)
         and normalized_status == "error"
         and not has_staged_retry_source
         and not has_fresh_retry_context
     ):
+        # The flag lifts the "retry it from the request" rule, never "nothing to restart from".
         return False, "Download cannot be retried"
 
     task.priority = priority
@@ -748,6 +760,8 @@ def _task_to_dict(
         "username": task.username,
         "request_id": task.request_id,
         "retry_available": can_retry_download_task(task, retry_status),
+        "reattached": bool(task.reattached),
+        "finished_at": task.finished_at,
     }
 
 

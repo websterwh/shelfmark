@@ -47,6 +47,7 @@ from shelfmark.release_sources.slskd.api import (
     transfer_is_complete,
     transfer_succeeded,
 )
+from shelfmark.release_sources.slskd.chat_autoprove import ChatAutoProver
 from shelfmark.release_sources.slskd.source import (
     SOURCE_NAME,
     build_client_from_config,
@@ -63,6 +64,9 @@ if TYPE_CHECKING:
 logger = setup_logger(__name__)
 
 POLL_INTERVAL = 2.0
+
+# Shared by every download so concurrent polls still scan private messages once a minute.
+_CHAT_AUTOPROVER = ChatAutoProver()
 COMPLETED_PATH_RETRY_INTERVAL = _DEFAULT_COMPLETED_PATH_RETRY_INTERVAL
 COMPLETED_PATH_MAX_ATTEMPTS = _DEFAULT_COMPLETED_PATH_MAX_ATTEMPTS
 # Polls with the transfer missing from slskd before giving up (~30s at POLL_INTERVAL).
@@ -332,6 +336,19 @@ def _safe_name(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", value or "").strip("._") or "download"
 
 
+def folder_maps_back(task_id: str) -> bool:
+    """Whether a task's own folder name leads back to this task id and no other.
+
+    The folder is ``_safe_name(task_id)``, and the leftovers sweep reads the id back by turning
+    the ``slskd_`` prefix into ``slskd:``. Search ids (``slskd:`` and hex) always map back. An id
+    sent in a queued payload may not: ``slskd:ab+cd`` would land in ``slskd_ab_cd``, which the
+    sweep would read as ``slskd:ab_cd``, find nothing recorded, and remove.
+    """
+    if not task_id.startswith("slskd:"):
+        return False
+    return _safe_name(task_id) == "slskd_" + task_id[len("slskd:") :]
+
+
 def _clean_prefix(raw: object) -> str:
     """The folder, relative to slskd's downloads folder, that holds Shelfmark's downloads."""
     text = str(raw or "").strip().replace("\\", "/").strip("/")
@@ -389,6 +406,23 @@ def _discard_folder(folder: Path) -> None:
             run_blocking_io(lambda: shutil.rmtree(folder))
     except OSError as e:
         logger.debug("Could not remove slskd folder %s: %s", folder, e)
+
+
+# Public names for the leftovers sweep, which reads the same settings and folder rules.
+def isolation_enabled() -> bool:
+    return _bool_setting("SLSKD_ISOLATE_DOWNLOADS", True)
+
+
+def destination_prefix() -> str:
+    return _clean_prefix(config.get("SLSKD_DESTINATION_PREFIX", DEFAULT_DESTINATION_PREFIX))
+
+
+def bool_setting(key: str, default: bool) -> bool:
+    return _bool_setting(key, default)
+
+
+def folder_complete(folder: Path, expected_sizes: list[int]) -> bool:
+    return _folder_complete(folder, expected_sizes)
 
 
 def _completed_remote_files(events: list[dict[str, Any]]) -> set[str]:
@@ -469,6 +503,11 @@ class SlskdHandler(DownloadHandler):
     def _get_client(self) -> SlskdClient | None:
         return build_client_from_config()
 
+    def _answer_chat_challenges(self, client: SlskdClient) -> None:
+        """Reply to anti-leech bots that block downloads until they get a chat message."""
+        if _bool_setting("SLSKD_CHAT_AUTOPROVE", False):
+            _CHAT_AUTOPROVER.maybe_scan(lambda: client, time.monotonic)
+
     # ── download ──────────────────────────────────────────────────────────────
 
     def download(
@@ -501,6 +540,11 @@ class SlskdHandler(DownloadHandler):
             return None
 
         if self._isolate_enabled():
+            if not folder_maps_back(task.task_id):
+                # Its folder would read back as another id, and the sweep could remove it.
+                status_callback("error", "This release's id cannot name its own download folder")
+                logger.warning("slskd task id %r does not map back from its folder", task.task_id)
+                return None
             outcome = self._download_isolated(
                 task, spec, client, cancel_flag, progress_callback, status_callback
             )
@@ -580,6 +624,10 @@ class SlskdHandler(DownloadHandler):
         progress_callback: Callable[[float], None],
         status_callback: Callable[[str, str | None], None],
     ) -> _TransferSnapshot | None:
+        """Follow a transfer until it finishes, fails, is cancelled or times out in the queue.
+
+        Answers chat challenges on the way when that is switched on.
+        """
         poll_interval = self._poll_interval()
         queue_timeout = self._queue_timeout_seconds()
         started = self._clock()
@@ -589,6 +637,7 @@ class SlskdHandler(DownloadHandler):
 
         try:
             while not cancel_flag.is_set():
+                self._answer_chat_challenges(client)
                 try:
                     transfers = client.list_downloads(spec.username)
                 except _SLSKD_ERRORS as e:
@@ -929,6 +978,10 @@ class SlskdHandler(DownloadHandler):
         progress_callback: Callable[[float], None],
         status_callback: Callable[[str, str | None], None],
     ) -> str | None:
+        """Follow an isolated download's files until they are all in its folder.
+
+        Returns None on success, else the reason it failed.
+        """
         poll_interval = self._poll_interval()
         queue_timeout = self._queue_timeout_seconds()
         started = self._clock()
@@ -940,6 +993,7 @@ class SlskdHandler(DownloadHandler):
 
         try:
             while not cancel_flag.is_set():
+                self._answer_chat_challenges(client)
                 now = self._clock()
                 records: dict[str, dict[str, Any] | None] = {}
                 try:

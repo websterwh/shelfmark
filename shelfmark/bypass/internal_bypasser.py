@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import random
+import shutil
 import signal
 import socket
 import stat
@@ -90,6 +91,22 @@ _HELPER_IDLE_TIMEOUT_DEFAULT = 180.0
 # How long to wait for a solved page to produce its document before the attempt is
 # abandoned. SeleniumBase's own get_page_source() allows one second; see _read_page_source.
 _PAGE_SOURCE_TIMEOUT_DEFAULT = 20.0
+# How often to ask whether a solved page has finished parsing, inside that same budget.
+_PAGE_LOAD_POLL_SECONDS = 0.25
+# Consecutive failed reads of the document state before falling back to the element read.
+# A page whose CDP calls keep failing will not start answering, and every retry spends
+# budget the caller needs.
+_PAGE_LOAD_MAX_READ_ERRORS = 3
+# The least time the fallback gets to look the `html` element up again, even when the
+# budget is spent: enough for one real lookup on a page that is there. It matches
+# SeleniumBase's own default for find().
+_PAGE_SOURCE_FALLBACK_FIND_SECONDS = 1.0
+# One CDP call, not two: a navigation can commit between a readiness read and an HTML
+# read, so the old document would pass the check and the first chunk of the new one would
+# be returned. Same reasoning as the atomic snapshot in _wait_for_aa_download_page.
+_LOADED_DOCUMENT_EXPRESSION = (
+    "document.readyState === 'loading' ? '' : document.documentElement.outerHTML"
+)
 # Leave time inside the existing browser watchdog for challenge solving and cleanup.
 _AA_WAITING_ROOM_TIMEOUT_SECONDS = 300.0
 _AA_WAITING_ROOM_POLL_SECONDS = 1.0
@@ -829,10 +846,12 @@ def _build_host_resolver_rules() -> list[str]:
                 continue
 
             try:
-                results = socket.getaddrinfo(hostname, 443, socket.AF_INET)
+                results = socket.getaddrinfo(hostname, 443, type=socket.SOCK_STREAM)
                 if results:
-                    ip = results[0][4][0]
-                    host_rules.append(f"MAP {hostname} {ip}")
+                    family, _, _, _, sockaddr = results[0]
+                    ip = str(sockaddr[0])
+                    target = f"[{ip}]" if family == socket.AF_INET6 else ip
+                    host_rules.append(f"MAP {hostname} {target}")
                     logger.debug("Chrome: Pre-resolved %s -> %s", hostname, ip)
                 else:
                     logger.warning("Chrome: No addresses returned for %s", hostname)
@@ -854,13 +873,60 @@ async def _read_page_source(page: Any) -> str:
     challenge is often still navigating to the real content, so the read times out even
     though the solve succeeded: the whole attempt is retried, and the repeated requests
     are what earn a 429 from a host that was about to serve us.
+
+    The `html` element existing is not enough either: it is there as soon as the first
+    bytes are parsed. Anna's Archive streams the head and filters of a search page before
+    the results, and the bypass check passes on that prefix, so reading the element at
+    once returned about 120 KB of a 745 KB page with no results table in it. So within the
+    same budget, wait for `document.readyState` to leave "loading" and read the whole
+    document. If the budget runs out or the reads keep failing, look the `html` element
+    up again and return what it holds, which is what this returned before.
     """
     timeout = _coerce_non_negative_float(
         app_config.get("BYPASS_PAGE_SOURCE_TIMEOUT", _PAGE_SOURCE_TIMEOUT_DEFAULT),
         _PAGE_SOURCE_TIMEOUT_DEFAULT,
     )
+    deadline = time.monotonic() + timeout
     element = await page.find("html", timeout=timeout)
+    html = await _read_loaded_document(page, deadline)
+    if html is not None:
+        return html
+    # The page may have navigated while we polled, and the element found above would then
+    # belong to the document it left: reading it raises a stale-node error. Look it up
+    # again in whatever document is there now.
+    remaining = max(deadline - time.monotonic(), _PAGE_SOURCE_FALLBACK_FIND_SECONDS)
+    element = await page.find("html", timeout=remaining)
     return await element.get_html_async()
+
+
+async def _read_loaded_document(page: Any, deadline: float) -> str | None:
+    """Return the document's HTML once it has finished parsing, or None by `deadline`.
+
+    The document is read at least once, so a spent budget still returns a page that has
+    already loaded.
+    """
+    errors = 0
+    while True:
+        try:
+            html = await page.evaluate(_LOADED_DOCUMENT_EXPRESSION)
+            # An empty string means still loading. SeleniumBase's evaluate() returns None
+            # when CDP sends back no value. Only a non-empty string is a document.
+            if isinstance(html, str) and html:
+                return html
+            errors = 0
+        except _CDP_OPERATION_ERRORS as e:
+            errors += 1
+            logger.debug("Reading the loaded document failed (%d): %s", errors, e)
+            if errors >= _PAGE_LOAD_MAX_READ_ERRORS:
+                logger.warning(
+                    "Could not read the loaded document after %d attempts; reading the page as it is",
+                    errors,
+                )
+                return None
+        if time.monotonic() >= deadline:
+            logger.warning("Page still loading after the page-source budget; reading it as it is")
+            return None
+        await asyncio.sleep(_PAGE_LOAD_POLL_SECONDS)
 
 
 async def _read_waiting_room_snapshot(
@@ -1499,6 +1565,11 @@ async def _close_websocket_connection(conn: Any) -> None:
 def _start_ffmpeg_recording(display: str) -> None:
     """Start FFmpeg screen recording for debug mode."""
     global DISPLAY
+    # Debug mode can be on when ffmpeg is not installed. A recording is a diagnostic, so
+    # going without one must not fail the bypass it was meant to help diagnose.
+    if shutil.which("ffmpeg") is None:
+        logger.warning("ffmpeg is not installed; no recording for this bypass.")
+        return
     RECORDING_DIR.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now(UTC).strftime("%y%m%d-%H%M%S")
     output_file = RECORDING_DIR / f"screen_recording_{timestamp}.mp4"

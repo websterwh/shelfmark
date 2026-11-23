@@ -1196,6 +1196,68 @@ class TestContentTypeAwareMatching:
 
         assert not auto_download.strict_match(release, _book(), content_type="ebook")
 
+    # Newznab releases, and Prowlarr ones outside MyAnonamouse, carry no format and the
+    # generic "book" content type, so the format named in the name is the only signal.
+    @staticmethod
+    def _usenet(title):
+        return _release(
+            title=title,
+            format=None,
+            content_type="book",
+            protocol=ReleaseProtocol.NZB,
+            seeders=None,
+        )
+
+    @staticmethod
+    def _ebook_format_match(release):
+        return auto_download._format_match(
+            release, "ebook", AUDIOBOOK_FORMATS, {"epub", "azw3", "mobi"}
+        )
+
+    def test_a_usenet_release_naming_its_format_matches_an_ebook_request(self):
+        release = self._usenet("Rick Rubin - The Creative Act (retail) (epub)")
+        book = _book(title="The Creative Act", authors=["Rick Rubin"])
+
+        assert auto_download.strict_match(release, book, content_type="ebook")
+
+    @pytest.mark.parametrize(
+        "title",
+        [
+            "Matt Dinniman - Dungeon Crawler Carl (retail) (epub)",
+            "Dungeon Crawler Carl [EPUB] - Matt Dinniman",
+            "Matt Dinniman - Dungeon Crawler Carl - azw3",
+            "Matt Dinniman - Dungeon Crawler Carl {MOBI}",
+        ],
+    )
+    def test_a_format_word_in_the_name_is_an_ebook_signal(self, title):
+        assert self._ebook_format_match(self._usenet(title))
+
+    @pytest.mark.parametrize(
+        "title",
+        [
+            "Matt Dinniman - Dungeon Crawler Carl (m4b)",
+            "Matt Dinniman - Dungeon Crawler Carl (epub) (Unabridged)",
+        ],
+    )
+    def test_an_audiobook_signal_still_fails_an_ebook_request(self, title):
+        assert not self._ebook_format_match(self._usenet(title))
+
+    def test_a_name_without_a_format_still_fails_an_ebook_request(self):
+        assert not self._ebook_format_match(
+            self._usenet("Matt Dinniman - Dungeon Crawler Carl (retail)")
+        )
+
+    @pytest.mark.parametrize(
+        "title",
+        [
+            "Matt Dinniman - Dungeon Crawler Carl (Mobile Edition)",
+            "Matt Dinniman - Dungeon Crawler Carl (Republished)",
+            "Matt Dinniman - Dungeon Crawler Carl (epubs)",
+        ],
+    )
+    def test_a_word_containing_a_format_is_not_an_ebook_signal(self, title):
+        assert not self._ebook_format_match(self._usenet(title))
+
     def test_ebook_ranking_prefers_epub_then_azw3_then_mobi(self):
         mobi = _release(format="mobi", seeders=50)
         azw3 = _release(format="azw3", seeders=1)
@@ -2544,6 +2606,13 @@ class TestRetryAfterCooldown:
                 )
         return row
 
+    @pytest.fixture(autouse=True)
+    def _a_source_is_configured(self, monkeypatch):
+        """A reopen needs a source to search, so every case here has one unless it removes it."""
+        monkeypatch.setattr(
+            auto_download, "_configured_source_priority", lambda _ct: ["audiobookbay"]
+        )
+
     def _reopen(self, user_db, **kwargs):
         kwargs.setdefault("cooldown_days", 7)
         kwargs.setdefault("db_path", user_db._db_path)
@@ -2552,6 +2621,32 @@ class TestRetryAfterCooldown:
     @staticmethod
     def _user(user_db):
         return user_db.create_user(username="reader", role="user")
+
+    @pytest.mark.parametrize(
+        ("role", "auth_mode"),
+        [("admin", "builtin"), ("user", "none")],
+        ids=["admin-owned", "no-login"],
+    )
+    def test_a_request_with_no_usable_source_is_left_as_it_is(
+        self, user_db, monkeypatch, role, auth_mode
+    ):
+        """An exempt owner still needs a source, or the reopened request would sit unsearched."""
+        monkeypatch.setattr(auto_download, "_configured_source_priority", lambda _ct: [])
+        owner = user_db.create_user(username="owner", role=role)
+        row = self._request(user_db, owner["id"], provider_id="1", history="error")
+        policy = auto_download.OwnerPolicy(user_db, auth_mode=auth_mode)
+
+        assert self._reopen(user_db, owner_policy=policy) == 0
+
+        stored = user_db.get_request(row["id"])
+        assert stored["status"] == "fulfilled"
+        assert stored["delivery_state"] == "error"
+
+    def test_an_admin_owned_request_with_a_source_is_still_reopened(self, user_db):
+        admin = user_db.create_user(username="ops", role="admin")
+        self._request(user_db, admin["id"], provider_id="1", history="active")
+
+        assert self._reopen(user_db) == 1
 
     def test_an_interrupted_download_is_reopened_and_may_use_the_same_release(self, user_db):
         row = self._request(user_db, self._user(user_db)["id"], provider_id="1", history="active")
@@ -2621,6 +2716,9 @@ class TestRetryAfterCooldown:
             "Failed to add to qbittorrent: Failed to connect to qBittorrent. This i",
             "Cannot connect to qBittorrent at http://x",
             "Connection refused",
+            "Failed to add to qbittorrent: qBittorrent authentication failed (HTTP 403)",
+            "Failed to add to qbittorrent: qBittorrent authentication failed (HTTP 401)",
+            "Failed to add to deluge: Deluge Web UI authentication failed",
         ],
     )
     def test_a_download_whose_client_was_down_is_not_held_against_its_release(
@@ -3562,7 +3660,11 @@ class TestSettleDeliveryStatesFromHistory:
         )
         assert self._state(user_db, rid) == "queued"
 
-    def test_the_stale_sweep_then_reopens_a_stalled_download(self, user_db):
+    def test_the_stale_sweep_then_reopens_a_stalled_download(self, user_db, monkeypatch):
+        """Once settled, a stalled download is reopened when a source can search it again."""
+        monkeypatch.setattr(
+            auto_download, "_configured_source_priority", lambda _ct: ["audiobookbay"]
+        )
         rid = self._fulfilled(
             user_db, state="downloading", delivery_updated_at="2026-10-16T20:56:38+00:00"
         )
@@ -3620,3 +3722,166 @@ class TestHistoryOrder:
             == 1
         )
         assert suite._state(user_db, rid) == "cancelled"
+
+
+class TestOwnerPolicyGate:
+    """Auto-download fulfils a request only where its owner could have downloaded it directly.
+
+    It runs as an admin, so without this a request made under an approval policy would be
+    approved by the pass instead of waiting for an admin.
+    """
+
+    @staticmethod
+    def _setup(monkeypatch, *, policy, auth_mode="builtin", searched=None):
+        """Turn auto-download on with two sources, the given policy and auth mode.
+
+        Every source has a match.
+        """
+        monkeypatch.setattr(auto_download, "app_config", _Config(AUTO_DOWNLOAD_ENABLED=True))
+        monkeypatch.setattr(
+            auto_download, "_configured_source_priority", lambda _ct: ["first", "second"]
+        )
+        monkeypatch.setattr("shelfmark.core.auth_modes.load_active_auth_mode", lambda: auth_mode)
+        monkeypatch.setattr(
+            auto_download, "load_users_request_policy_settings", lambda: dict(policy)
+        )
+        monkeypatch.setattr(
+            "shelfmark.core.library_index.is_in_library", lambda *_args, **_kwargs: False
+        )
+        _stub_provider(monkeypatch, _book())
+
+        def _search(source_name, *_args, **_kwargs):
+            """Return one matching release from any source asked, recording its name."""
+            if searched is not None:
+                searched.append(source_name)
+            return None, [_release(source=source_name)], None
+
+        monkeypatch.setattr(auto_download, "search_source_releases", _search)
+
+    @staticmethod
+    def _queue(release_data, priority, *, user_id, username):
+        return True, None
+
+    def _run(self, user_db, admin):
+        return auto_download.auto_download_pending(
+            user_db, queue_release=self._queue, admin_user_id=admin["id"]
+        )
+
+    APPROVAL = {"REQUESTS_ENABLED": True, "REQUEST_POLICY_DEFAULT_AUDIOBOOK": "request_book"}
+    DIRECT = {"REQUESTS_ENABLED": True, "REQUEST_POLICY_DEFAULT_AUDIOBOOK": "download"}
+
+    def test_a_request_awaiting_approval_is_left_exactly_as_it_was(self, user_db, monkeypatch):
+        searched: list[str] = []
+        self._setup(monkeypatch, policy=self.APPROVAL, searched=searched)
+        admin = user_db.create_user(username="admin", role="admin")
+        reader = user_db.create_user(username="reader", role="user")
+        row = _pending_request(user_db, reader["id"])
+
+        summary = self._run(user_db, admin)
+
+        assert summary["queued"] == 0
+        assert summary["awaiting_approval"] == 1
+        assert searched == []
+        # No backoff state, note or review: the same as a manual request awaiting review.
+        assert user_db.get_request(row["id"]) == row
+
+    def test_a_request_the_owner_could_download_directly_is_fulfilled(self, user_db, monkeypatch):
+        self._setup(monkeypatch, policy=self.DIRECT)
+        admin = user_db.create_user(username="admin", role="admin")
+        reader = user_db.create_user(username="reader", role="user")
+        row = _pending_request(user_db, reader["id"])
+
+        summary = self._run(user_db, admin)
+
+        assert summary["queued"] == 1
+        assert user_db.get_request(row["id"])["status"] == "fulfilled"
+
+    def test_an_admins_synced_request_is_fulfilled_whatever_the_policy(self, user_db, monkeypatch):
+        self._setup(monkeypatch, policy=self.APPROVAL)
+        admin = user_db.create_user(username="admin", role="admin")
+        row = _pending_request(user_db, admin["id"])
+
+        summary = self._run(user_db, admin)
+
+        assert summary["queued"] == 1
+        assert user_db.get_request(row["id"])["status"] == "fulfilled"
+
+    def test_a_blocked_content_type_is_left_untouched(self, user_db, monkeypatch):
+        self._setup(
+            monkeypatch,
+            policy={"REQUESTS_ENABLED": True, "REQUEST_POLICY_DEFAULT_AUDIOBOOK": "blocked"},
+        )
+        admin = user_db.create_user(username="admin", role="admin")
+        reader = user_db.create_user(username="reader", role="user")
+        row = _pending_request(user_db, reader["id"])
+
+        summary = self._run(user_db, admin)
+
+        assert summary["awaiting_approval"] == 1
+        assert user_db.get_request(row["id"]) == row
+
+    def test_only_the_sources_the_owner_may_download_from_are_searched(self, user_db, monkeypatch):
+        searched: list[str] = []
+        policy = {
+            **self.DIRECT,
+            "REQUEST_POLICY_RULES": [
+                {"source": "first", "content_type": "audiobook", "mode": "request_release"}
+            ],
+        }
+        self._setup(monkeypatch, policy=policy, searched=searched)
+        admin = user_db.create_user(username="admin", role="admin")
+        reader = user_db.create_user(username="reader", role="user")
+        _pending_request(user_db, reader["id"])
+
+        summary = self._run(user_db, admin)
+
+        assert summary["queued"] == 1
+        assert searched == ["second"]
+
+    def test_a_per_user_override_counts(self, user_db, monkeypatch):
+        self._setup(monkeypatch, policy=self.APPROVAL)
+        admin = user_db.create_user(username="admin", role="admin")
+        reader = user_db.create_user(username="reader", role="user")
+        user_db.set_user_settings(reader["id"], {"REQUEST_POLICY_DEFAULT_AUDIOBOOK": "download"})
+        _pending_request(user_db, reader["id"])
+
+        assert self._run(user_db, admin)["queued"] == 1
+
+    def test_with_requests_off_the_owner_downloads_directly_so_the_pass_fulfils(
+        self, user_db, monkeypatch
+    ):
+        self._setup(monkeypatch, policy={**self.APPROVAL, "REQUESTS_ENABLED": False})
+        admin = user_db.create_user(username="admin", role="admin")
+        reader = user_db.create_user(username="reader", role="user")
+        _pending_request(user_db, reader["id"])
+
+        assert self._run(user_db, admin)["queued"] == 1
+
+    def test_without_login_there_is_no_policy_to_apply(self, user_db, monkeypatch):
+        self._setup(monkeypatch, policy=self.APPROVAL, auth_mode="none")
+        admin = user_db.create_user(username="admin", role="admin")
+        reader = user_db.create_user(username="reader", role="user")
+        _pending_request(user_db, reader["id"])
+
+        assert self._run(user_db, admin)["queued"] == 1
+
+    @pytest.mark.parametrize(("policy", "reopened"), [(APPROVAL, 0), (DIRECT, 1)])
+    def test_a_failed_download_is_only_reopened_when_the_pass_could_fulfil_it(
+        self, user_db, monkeypatch, policy, reopened
+    ):
+        """A failed download is reopened only when its owner's policy lets the pass fulfil it."""
+        self._setup(monkeypatch, policy=policy)
+        reader = user_db.create_user(username="reader", role="user")
+        row = TestRetryAfterCooldown._request(user_db, reader["id"], provider_id="1")
+
+        assert (
+            auto_download.reopen_stale_failures(
+                user_db,
+                cooldown_days=7,
+                db_path=user_db._db_path,
+                now=TestRetryAfterCooldown.NOW,
+            )
+            == reopened
+        )
+        expected = "pending" if reopened else "fulfilled"
+        assert user_db.get_request(row["id"])["status"] == expected
