@@ -37,6 +37,19 @@ _TIMEOUT = (10, 30)
 _LOGIN_PATH = "/eapi/user/login"
 _SEARCH_PATH = "/eapi/book/search"
 
+# Tried after the user's configured mirror(s), in order, only when those did not answer
+# JSON. These are known to serve Z-Library's /eapi directly rather than sitting behind
+# the browser check its content-facing mirrors use - a user's bookmarked mirror is
+# content-facing more often than not, so this is what makes login/search/download work
+# without asking them to find and configure a separate API host themselves.
+_FALLBACK_MIRRORS = (
+    "https://zlib.li",
+    "https://z-lib.bz",
+    "https://z-library.ec",
+    "https://article.sk",
+    "https://articles.sk",
+)
+
 
 def normalize_mirror(base: str) -> str | None:
     """Return a configured mirror as a bare HTTPS origin, or None if malformed."""
@@ -299,9 +312,14 @@ class ZlibClient:
     """
 
     def __init__(self, base_urls: list[str], *, session: requests.Session | None = None) -> None:
-        self._base_urls = list(
+        configured = list(
             dict.fromkeys(origin for url in base_urls if (origin := normalize_mirror(url)))
         )
+        # Known-working API hosts as a fallback for when every configured mirror turns
+        # out to be content-only (see _FALLBACK_MIRRORS above).
+        self._base_urls = configured + [
+            host for host in _FALLBACK_MIRRORS if host not in configured
+        ]
         self._http = session or requests.Session()
         self._sessions: dict[str, ZlibSession] = {}
 

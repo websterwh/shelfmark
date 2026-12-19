@@ -147,7 +147,7 @@ def check_mirror(base: str) -> str | None:
     ):
         return "Expected a public Libgen mirror URL without credentials, query or fragment."
     try:
-        search_libgen("history", [base], max_results=25, timeout=(3, 5))
+        search_libgen("history", [base], max_results=25, timeout=(5, 15))
     except SourceUnavailableError as exc:
         return str(exc)
     return None

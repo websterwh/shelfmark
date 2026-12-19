@@ -142,7 +142,7 @@ def test_search_libgen_all_mirrors_failed_raises_unavailable():
 def test_check_mirror_accepts_valid_table(page):
     with patch.object(scraper, "fetch_page", return_value=page) as fetch:
         assert scraper.check_mirror("https://mirror.example/") is None
-    fetch.assert_called_once_with("https://mirror.example/index.php?req=history&res=25", (3, 5))
+    fetch.assert_called_once_with("https://mirror.example/index.php?req=history&res=25", (5, 15))
 
 
 @pytest.mark.parametrize("page", [None, html.NO_TABLE_HTML])

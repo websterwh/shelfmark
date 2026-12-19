@@ -169,7 +169,8 @@ def test_login_failure_raises_auth_error_without_marking_exhausted():
     assert is_account_exhausted("a@example.com") is False
 
 
-def test_every_mirror_down_raises_unavailable():
+def test_every_mirror_down_raises_unavailable(monkeypatch):
+    monkeypatch.setattr(api, "_FALLBACK_MIRRORS", ())
     session = MagicMock()
     session.request.return_value = _response(status_code=403)
     client = ZlibClient(["https://a.example", "https://b.example"], session=session)
@@ -271,7 +272,58 @@ def test_download_link_returns_absolute_url():
     assert base_url == "https://mirror.example"
 
 
-def test_no_implicit_login_fallback():
+def test_fallback_mirrors_are_only_tried_after_configured_mirrors(monkeypatch):
+    monkeypatch.setattr(api, "_FALLBACK_MIRRORS", ("https://fallback.example",))
+    client = ZlibClient(["https://mirror-one.example", "https://mirror-two.example"])
+    assert client._base_urls == [
+        "https://mirror-one.example",
+        "https://mirror-two.example",
+        "https://fallback.example",
+    ]
+
+
+def test_fallback_mirror_already_configured_is_not_duplicated(monkeypatch):
+    monkeypatch.setattr(api, "_FALLBACK_MIRRORS", ("https://mirror-one.example",))
+    client = ZlibClient(["https://mirror-one.example"])
+    assert client._base_urls == ["https://mirror-one.example"]
+
+
+def test_falls_back_to_a_known_mirror_when_configured_mirror_is_content_only(monkeypatch):
+    """Reproduces the real-world bug: a configured mirror that answers 200 with an
+    HTML/JS shell on every path (including /eapi) instead of JSON. The client must
+    fall through to a known-working mirror rather than giving up."""
+    monkeypatch.setattr(api, "_FALLBACK_MIRRORS", ("https://fallback.example",))
+
+    def post(method, url, **kwargs):
+        if url.startswith("https://content-mirror.example"):
+            response = MagicMock()
+            response.status_code = 200
+            response.json.side_effect = ValueError("not json")
+            return response
+        return _response(
+            payload={
+                "success": 1,
+                "user": {
+                    "id": "1",
+                    "remix_userkey": "key",
+                    "downloads_today": 0,
+                    "downloads_limit": 10,
+                },
+            }
+        )
+
+    session = MagicMock()
+    session.request.side_effect = post
+    client = ZlibClient(["https://content-mirror.example"], session=session)
+    account = ZlibAccount(email="a@example.com", password="pw")
+
+    zlib_session = client.login(account)
+    assert zlib_session.user_id == "1"
+    assert zlib_session.base_url == "https://fallback.example"
+
+
+def test_no_implicit_login_fallback(monkeypatch):
+    monkeypatch.setattr(api, "_FALLBACK_MIRRORS", ())
     session = MagicMock()
     session.request.return_value = _response()
     session.request.return_value.json.side_effect = ValueError("HTML")
@@ -304,6 +356,7 @@ def test_no_implicit_login_fallback():
     ],
 )
 def test_invalid_origins_never_receive_requests(base, monkeypatch):
+    monkeypatch.setattr(api, "_FALLBACK_MIRRORS", ())
     session = MagicMock()
     monkeypatch.setattr(api.requests, "Session", session)
     assert api.check_mirror(base)
