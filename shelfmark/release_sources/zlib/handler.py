@@ -89,17 +89,17 @@ class ZlibHandler(DownloadHandler):
                     status_callback("cancelled", "Cancelled")
                     return None
 
-                status_callback("resolving", f"Resolving Z-Library ({account.email})")
+                status_callback("resolving", "Resolving Z-Library")
                 try:
                     file_url, base_url = client.download_link(account, book_id, book_hash)
                 except ZlibQuotaExceededError:
-                    logger.info("Z-Library account %s is quota-exhausted, rotating", account.email)
+                    logger.info("Z-Library account is quota-exhausted, rotating")
                     continue
                 except ZlibAuthError:
-                    logger.warning("Z-Library login failed for %s, trying next account", account.email)
+                    logger.warning("Z-Library login failed, trying next account")
                     continue
-                except ZlibError as exc:
-                    logger.warning("Z-Library resolution failed for %s: %s", account.email, exc)
+                except ZlibError:
+                    logger.warning("Z-Library resolution failed, trying next account")
                     continue
 
                 data = downloader.download_url(
@@ -114,7 +114,7 @@ class ZlibHandler(DownloadHandler):
                 if not data:
                     continue
                 if data.tell() < _MIN_VALID_FILE_SIZE:
-                    logger.warning("Z-Library file too small from %s, treating as failure", base_url)
+                    logger.warning("Z-Library file too small, treating as failure")
                     continue
 
                 data.seek(0)

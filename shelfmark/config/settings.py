@@ -1937,6 +1937,32 @@ def _on_save_mirrors(values: dict[str, Any]) -> dict[str, Any]:
 register_on_save("mirrors", _on_save_mirrors)
 
 
+def _check_search_mirrors(current_values: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Probe every configured LibGen/Z-Library mirror without logging in."""
+    from shelfmark.core import mirrors
+    from shelfmark.release_sources.libgen.scraper import check_mirror as check_libgen_mirror
+    from shelfmark.release_sources.zlib.api import check_mirror as check_zlib_mirror
+
+    details = []
+    healthy = 0
+    for label, urls, probe in (
+        ("LibGen", mirrors.get_libgen_mirrors(), check_libgen_mirror),
+        ("Z-Library", mirrors.get_zlib_mirrors(), check_zlib_mirror),
+    ):
+        for index, url in enumerate(urls, start=1):
+            problem = probe(url)
+            if problem is None:
+                healthy += 1
+            details.append(f"{label} #{index} ({url}): {problem or 'OK'}")
+    if not details:
+        return {"success": False, "message": "Configure a LibGen or Z-Library mirror first."}
+    return {
+        "success": healthy == len(details),
+        "message": f"{healthy}/{len(details)} configured mirrors reachable.",
+        "details": details,
+    }
+
+
 @register_settings("mirrors", "Mirrors", icon="globe", order=23, group="direct_download")
 def mirror_settings() -> list[SettingsField]:
     """Configure download source mirrors."""
@@ -1981,8 +2007,14 @@ def mirror_settings() -> list[SettingsField]:
         TagListField(
             key="ZLIB_MIRROR_URLS",
             label="Z-Library",
-            description="Only the first mirror in the list is used.",
+            description="Mirrors are tried in the order you add them until one works.",
             placeholder="https://your-zlibrary-mirror.example",
+        ),
+        ActionButton(
+            key="check_search_mirrors",
+            label="Check search mirrors",
+            description="Test every configured LibGen and Z-Library mirror in list order, without logging in.",
+            callback=_check_search_mirrors,
         ),
         # === WELIB ===
         TagListField(

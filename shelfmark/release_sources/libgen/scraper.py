@@ -17,7 +17,7 @@ from shelfmark.core.languages import normalize_language
 from shelfmark.core.logger import setup_logger
 from shelfmark.download import http as downloader
 from shelfmark.download import network
-from shelfmark.release_sources import BrowseRecord
+from shelfmark.release_sources import BrowseRecord, SourceUnavailableError
 
 logger = setup_logger(__name__)
 
@@ -115,16 +115,42 @@ def search_libgen(
     table is empty ([] is returned as final). Mirrors can lag independently, but falling
     through on every empty result would multiply latency under the shared search deadline,
     so an empty-but-well-formed answer is trusted rather than re-queried elsewhere.
+    Raise SourceUnavailableError if every configured mirror fails.
     """
     for base in mirrors:
         url = f"{base.rstrip('/')}/index.php?req={quote(query)}&res={max_results}"
-        html = fetch_page(url, timeout)
-        if html is None:
+        try:
+            html = fetch_page(url, timeout)
+            records = _parse_results(html, base) if html else None
+        except ValueError:
+            # A malformed mirror URL or response must not prevent trying the next mirror.
             continue
-        records = _parse_results(html, base)
         if records is not None:
             return records
+    if mirrors:
+        raise SourceUnavailableError("No Libgen mirror returned a valid search page.")
     return []
+
+
+def check_mirror(base: str) -> str | None:
+    """Probe the public catalogue without using credentials or a user's query."""
+    try:
+        parts = urlsplit(base)
+    except ValueError:
+        return "Invalid Libgen mirror URL."
+    if (
+        parts.scheme not in {"http", "https"}
+        or not parts.hostname
+        or parts.username is not None
+        or parts.query
+        or parts.fragment
+    ):
+        return "Expected a public Libgen mirror URL without credentials, query or fragment."
+    try:
+        search_libgen("history", [base], max_results=25, timeout=(3, 5))
+    except SourceUnavailableError as exc:
+        return str(exc)
+    return None
 
 
 def fetch_record_by_md5(

@@ -21,8 +21,8 @@ def test_is_available_requires_enabled_mirror_and_account():
     with (
         _patched_config({"ZLIB_SEARCH_ENABLED": True, "ZLIB_ACCOUNTS": accounts}),
         patch(
-            "shelfmark.release_sources.zlib.source.mirrors.has_zlib_mirror_configuration",
-            return_value=True,
+            "shelfmark.release_sources.zlib.source.mirrors.get_zlib_mirrors",
+            return_value=["https://mirror.example"],
         ),
     ):
         assert source.is_available() is True
@@ -31,8 +31,8 @@ def test_is_available_requires_enabled_mirror_and_account():
     with (
         _patched_config({"ZLIB_SEARCH_ENABLED": True, "ZLIB_ACCOUNTS": []}),
         patch(
-            "shelfmark.release_sources.zlib.source.mirrors.has_zlib_mirror_configuration",
-            return_value=True,
+            "shelfmark.release_sources.zlib.source.mirrors.get_zlib_mirrors",
+            return_value=["https://mirror.example"],
         ),
     ):
         assert source.is_available() is False
@@ -41,8 +41,8 @@ def test_is_available_requires_enabled_mirror_and_account():
     with (
         _patched_config({"ZLIB_SEARCH_ENABLED": True, "ZLIB_ACCOUNTS": accounts}),
         patch(
-            "shelfmark.release_sources.zlib.source.mirrors.has_zlib_mirror_configuration",
-            return_value=False,
+            "shelfmark.release_sources.zlib.source.mirrors.get_zlib_mirrors",
+            return_value=[],
         ),
     ):
         assert source.is_available() is False
@@ -51,8 +51,8 @@ def test_is_available_requires_enabled_mirror_and_account():
     with (
         _patched_config({"ZLIB_SEARCH_ENABLED": False, "ZLIB_ACCOUNTS": accounts}),
         patch(
-            "shelfmark.release_sources.zlib.source.mirrors.has_zlib_mirror_configuration",
-            return_value=True,
+            "shelfmark.release_sources.zlib.source.mirrors.get_zlib_mirrors",
+            return_value=["https://mirror.example"],
         ),
     ):
         assert source.is_available() is False
@@ -131,10 +131,6 @@ def test_search_logs_in_and_searches_with_an_authenticated_session():
             }
         ),
         patch(
-            "shelfmark.release_sources.zlib.source.mirrors.has_zlib_mirror_configuration",
-            return_value=True,
-        ),
-        patch(
             "shelfmark.release_sources.zlib.source.mirrors.get_zlib_mirrors",
             return_value=["https://mirror.example"],
         ),
@@ -164,10 +160,6 @@ def test_search_rotates_past_an_account_that_fails_authentication():
     with (
         _patched_config(
             {"ZLIB_SEARCH_ENABLED": True, "ZLIB_ACCOUNTS": accounts, "ZLIB_SEARCH_MAX_RESULTS": 5}
-        ),
-        patch(
-            "shelfmark.release_sources.zlib.source.mirrors.has_zlib_mirror_configuration",
-            return_value=True,
         ),
         patch(
             "shelfmark.release_sources.zlib.source.mirrors.get_zlib_mirrors",

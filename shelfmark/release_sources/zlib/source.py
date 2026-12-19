@@ -30,7 +30,6 @@ from shelfmark.release_sources.zlib.api import (
     ZlibClient,
     ZlibError,
     ZlibSession,
-    ZlibUnavailableError,
     parse_accounts,
 )
 
@@ -87,13 +86,16 @@ class ZlibSource(ReleaseSource):
     display_name = "Z-Library"
     supported_content_types: ClassVar[list[str]] = ["ebook"]
 
-    def is_available(self) -> bool:
-        """Available when enabled, with a configured mirror and at least one account."""
+    def _configured_mirrors(self) -> list[str]:
+        """Mirrors to try, when search is enabled and at least one account is configured."""
         if config.get("ZLIB_SEARCH_ENABLED", False) is not True:
-            return False
-        if not mirrors.has_zlib_mirror_configuration():
-            return False
-        return bool(parse_accounts(config.get("ZLIB_ACCOUNTS", [])))
+            return []
+        if not parse_accounts(config.get("ZLIB_ACCOUNTS", [])):
+            return []
+        return mirrors.get_zlib_mirrors()
+
+    def is_available(self) -> bool:
+        return bool(self._configured_mirrors())
 
     def search(
         self,
@@ -106,7 +108,8 @@ class ZlibSource(ReleaseSource):
         """Search Z-Library for releases of a book."""
         if content_type != "ebook":
             return []
-        if not self.is_available():
+        base_urls = self._configured_mirrors()
+        if not base_urls:
             return []
 
         queries = _build_query_candidates(plan, book)
@@ -116,23 +119,16 @@ class ZlibSource(ReleaseSource):
         max_results = _coerce_positive_int(
             config.get("ZLIB_SEARCH_MAX_RESULTS", _DEFAULT_MAX_RESULTS), _DEFAULT_MAX_RESULTS
         )
-        client = ZlibClient(mirrors.get_zlib_mirrors())
-
-        # Z-Library denies anonymous search, so search through a logged-in account,
-        # rotating to the next one exactly as downloads do.
-        session = self._login(client)
-
-        for query in queries:
-            logger.info("Searching Z-Library for: %s", query)
-            try:
+        try:
+            client = ZlibClient(base_urls)
+            session = self._login(client)
+            for query in queries:
                 books = client.search(query, limit=max_results, auth=session)
-            except ZlibUnavailableError as exc:
-                raise SourceUnavailableError(str(exc)) from exc
-            except ZlibError as exc:
-                logger.warning("Z-Library search failed: %s", exc)
-                continue
-            if books:
-                return [self._book_to_release(b) for b in books]
+                if books:
+                    return [self._book_to_release(b) for b in books]
+        except ZlibError:
+            msg = "Z-Library search failed. Check the configured mirrors and accounts."
+            raise SourceUnavailableError(msg) from None
         return []
 
     def _login(self, client: ZlibClient) -> ZlibSession:
@@ -149,11 +145,8 @@ class ZlibSource(ReleaseSource):
         for account in accounts:
             try:
                 return client.login(account, require_quota=False)
-            except ZlibAuthError as exc:
-                logger.warning("Z-Library login failed for %s: %s", account.email, exc)
-                continue
-            except ZlibUnavailableError as exc:
-                raise SourceUnavailableError(str(exc)) from exc
+            except ZlibAuthError:
+                logger.warning("Z-Library login failed, trying next account")
 
         msg = "No Z-Library account could be authenticated"
         raise SourceUnavailableError(msg)

@@ -7,12 +7,8 @@ the moment one reports its daily download limit has been reached. Exhaustion is 
 to disk (keyed by email + UTC date) so a restart does not retry an account the site
 already turned down today.
 
-The HTTP surface mirrors Z-Library's own JSON API (``/eapi/...``). The configured mirror
-under Settings -> Mirrors -> Z-Library is tried first, but not every mirror a user might
-reasonably bookmark answers ``/eapi`` directly - some are content-only domains that sit
-behind a browser check and return an HTML/JS shell on every path, API included. A small
-built-in list of known API-answering hosts is tried as a fallback so login/search/download
-still work against those, without requiring a separate "API host" setting.
+Each configured mirror is tried as an HTTPS API origin; downloads and search both fail
+over to the next configured mirror on error.
 """
 
 from __future__ import annotations
@@ -25,6 +21,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import requests
 
@@ -37,23 +34,57 @@ _USER_AGENT = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 _TIMEOUT = (10, 30)
-# Statuses that mean "this host is behind a browser check right now" rather than "the
-# API itself rejected the request" - worth trying the next configured mirror for.
-_WALL_STATUSES = frozenset({403, 503, 513, 517})
-_RATE_LIMIT_STATUS = 429
-# Tried after the user's configured mirror(s), in order, only when those did not answer
-# JSON. These are gateway hosts that are known to serve Z-Library's /eapi directly
-# rather than sitting behind the browser check its content mirrors use. A user's
-# bookmarked mirror is content-facing more often than not, so this fallback is what
-# makes login/search/download work without asking them to find and configure a
-# separate API host themselves.
-_FALLBACK_API_HOSTS = (
-    "https://zlib.li",
-    "https://z-lib.bz",
-    "https://z-library.ec",
-    "https://article.sk",
-    "https://articles.sk",
-)
+_LOGIN_PATH = "/eapi/user/login"
+_SEARCH_PATH = "/eapi/book/search"
+
+
+def normalize_mirror(base: str) -> str | None:
+    """Return a configured mirror as a bare HTTPS origin, or None if malformed."""
+    if not isinstance(base, str) or not re.fullmatch(r"[\x21-\x7e]+", base):
+        return None
+    try:
+        parts = urlsplit(base)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return None
+    if not host or parts.scheme != "https" or port == 0 or "%" in host:
+        return None
+    if ":" in host:  # urlsplit validates bracketed IPv6 addresses.
+        host = f"[{host}]"
+    elif len(host) > 253 or not all(
+        re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in host.split(".")
+    ):
+        return None
+    origin = f"https://{host}" + (f":{port}" if port else "")
+    if base.lower() not in (origin, origin + "/"):
+        return None
+    return f"https://{host}" if port == 443 else origin
+
+
+def check_mirror(base: str) -> str | None:
+    """Probe a single configured mirror without accounts, cookies or netrc credentials."""
+    origin = normalize_mirror(base)
+    if not origin:
+        return "Invalid HTTPS Z-Library mirror URL."
+    try:
+        with requests.Session() as http:
+            http.trust_env = False
+            response = http.get(
+                f"{origin}/eapi/info",
+                headers={"Accept": "application/json", "User-Agent": _USER_AGENT},
+                timeout=(3, 5),
+                allow_redirects=False,
+            )
+        if response.status_code != 200:
+            return f"HTTP {response.status_code}"
+        payload = response.json()
+    except ValueError:
+        return "Invalid JSON response"
+    except requests.RequestException:
+        return "API connection failed"
+    if not isinstance(payload, dict) or payload.get("success") != 1 or payload.get("error"):
+        return "Unexpected API response"
+    return None
 
 
 class ZlibError(Exception):
@@ -152,7 +183,7 @@ class _ExhaustionStore:
     def _read(self) -> dict[str, str]:
         try:
             raw = json.loads(self._path.read_text("utf-8"))
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return {}
         if not isinstance(raw, dict):
             return {}
@@ -260,7 +291,7 @@ def _book_from_payload(raw: dict[str, Any]) -> ZlibBook | None:
 
 
 class ZlibClient:
-    """Talks to the Z-Library JSON API across the configured mirror list.
+    """Talks to the Z-Library JSON API across the configured mirrors, failing over on error.
 
     Accounts are logged into lazily and cached in memory for the life of the client
     instance. A fresh ``ZlibClient()`` per search/download keeps this simple and avoids
@@ -268,13 +299,9 @@ class ZlibClient:
     """
 
     def __init__(self, base_urls: list[str], *, session: requests.Session | None = None) -> None:
-        configured = [url.rstrip("/") for url in base_urls if url]
-        # The configured mirror(s) are tried first since that is what the user picked;
-        # the known API gateways are appended as a fallback for when the configured
-        # mirror turns out to be content-only (see module docstring).
-        self._base_urls = configured + [
-            host for host in _FALLBACK_API_HOSTS if host not in configured
-        ]
+        self._base_urls = list(
+            dict.fromkeys(origin for url in base_urls if (origin := normalize_mirror(url)))
+        )
         self._http = session or requests.Session()
         self._sessions: dict[str, ZlibSession] = {}
 
@@ -289,7 +316,7 @@ class ZlibClient:
         """Return ``(payload, base_url)`` - callers that cache a session need to know
         which base actually answered, not just the first configured one."""
         if not self._base_urls:
-            msg = "No Z-Library mirror is configured"
+            msg = "No valid Z-Library mirror is configured"
             raise ZlibUnavailableError(msg)
 
         headers = {"User-Agent": _USER_AGENT, "Accept": "application/json"}
@@ -299,7 +326,7 @@ class ZlibClient:
             headers["remix-userkey"] = auth.user_key
             cookies = {"remix_userid": auth.user_id, "remix_userkey": auth.user_key}
 
-        bases = [auth.base_url] if auth else []
+        bases = [auth.base_url] if auth and auth.base_url in self._base_urls else []
         bases += [url for url in self._base_urls if url not in bases]
 
         errors: list[str] = []
@@ -313,15 +340,16 @@ class ZlibClient:
                     headers=headers,
                     cookies=cookies,
                     timeout=_TIMEOUT,
+                    allow_redirects=False,
                 )
             except requests.exceptions.RequestException as exc:
                 errors.append(f"{base}: {type(exc).__name__}")
                 continue
 
-            if response.status_code == _RATE_LIMIT_STATUS:
-                errors.append(f"{base}: rate limited (429)")
-                continue
-            if response.status_code in _WALL_STATUSES:
+            status = response.status_code
+            if path == _LOGIN_PATH and status == 401:
+                raise ZlibAuthError("Login rejected")
+            if not 200 <= status < 300 and not (path == _LOGIN_PATH and status in (400, 403, 422)):
                 errors.append(f"{base}: HTTP {response.status_code}")
                 continue
 
@@ -333,12 +361,45 @@ class ZlibClient:
 
             if isinstance(payload, dict) and isinstance(payload.get("response"), dict):
                 inner = payload["response"]
-                if "success" not in inner and "success" in payload:
+                if "success" in payload:
                     inner.setdefault("success", payload["success"])
+                if payload.get("success") == 0 or payload.get("error"):
+                    inner["success"] = 0
+                    inner["error"] = payload.get("error") or inner.get("error")
                 payload = inner
 
             if not isinstance(payload, dict):
                 errors.append(f"{base}: unexpected response shape")
+                continue
+
+            failed = payload.get("success") in (0, "0") or payload.get("error")
+            if path == _LOGIN_PATH:
+                if failed:
+                    raise ZlibAuthError("Login rejected")
+                user = payload.get("user")
+                valid = (
+                    status < 300
+                    and payload.get("success") == 1
+                    and isinstance(user, dict)
+                    and user.get("id")
+                    and user.get("remix_userkey")
+                )
+            elif path == _SEARCH_PATH:
+                if failed:
+                    errors.append(f"{base}: Access denied or search failed")
+                    continue
+                valid = isinstance(payload.get("books"), list)
+            else:
+                file_info = payload.get("file")
+                valid = isinstance(file_info, dict) and (
+                    file_info.get("allowDownload") is False
+                    or (
+                        not failed
+                        and (file_info.get("downloadLink") or file_info.get("download_link"))
+                    )
+                )
+            if not valid:
+                errors.append(f"{base}: unexpected API response")
                 continue
 
             if auth is not None and base != auth.base_url:
@@ -366,7 +427,7 @@ class ZlibClient:
             return cached
 
         payload, answered_base = self._request(
-            "POST", "/eapi/user/login", data={"email": account.email, "password": account.password}
+            "POST", _LOGIN_PATH, data={"email": account.email, "password": account.password}
         )
         user = payload.get("user") if isinstance(payload.get("user"), dict) else None
         if not payload.get("success") or not user:
@@ -381,8 +442,12 @@ class ZlibClient:
 
         limit = user.get("downloads_limit")
         today = user.get("downloads_today")
-        downloads_limit = int(limit) if isinstance(limit, int | float | str) and str(limit).isdigit() else None
-        downloads_today = int(today) if isinstance(today, int | float | str) and str(today).isdigit() else None
+        downloads_limit = (
+            int(limit) if isinstance(limit, int | float | str) and str(limit).isdigit() else None
+        )
+        downloads_today = (
+            int(today) if isinstance(today, int | float | str) and str(today).isdigit() else None
+        )
         downloads_left = (
             max(downloads_limit - downloads_today, 0)
             if downloads_limit is not None and downloads_today is not None
@@ -419,7 +484,7 @@ class ZlibClient:
         """
         payload, _ = self._request(
             "POST",
-            "/eapi/book/search",
+            _SEARCH_PATH,
             auth=auth,
             data={"message": query, "page": 1, "limit": limit},
         )

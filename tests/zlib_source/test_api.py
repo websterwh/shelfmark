@@ -3,6 +3,7 @@
 from unittest.mock import MagicMock
 
 import pytest
+import requests
 
 from shelfmark.release_sources.zlib import api
 from shelfmark.release_sources.zlib.api import (
@@ -34,13 +35,6 @@ def _isolated_state_path(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "_store", None)
     yield state_file
     monkeypatch.setattr(api, "_store", None)
-
-
-@pytest.fixture(autouse=True)
-def _no_fallback_hosts(monkeypatch):
-    """Most tests exercise only the configured mirror(s); the dedicated fallback
-    tests below re-enable the real fallback host list explicitly."""
-    monkeypatch.setattr(api, "_FALLBACK_API_HOSTS", ())
 
 
 def test_parse_accounts_skips_incomplete_and_duplicate_rows():
@@ -277,49 +271,107 @@ def test_download_link_returns_absolute_url():
     assert base_url == "https://mirror.example"
 
 
-def test_falls_back_to_known_api_host_when_configured_mirror_is_content_only(monkeypatch):
-    """Reproduces the real-world bug: a configured mirror that answers 200 with an
-    HTML/JS shell on every path (including /eapi) instead of JSON. The client must
-    fall through to a known-working API host rather than giving up."""
-    monkeypatch.setattr(api, "_FALLBACK_API_HOSTS", ("https://fallback.example",))
-
-    def post(method, url, **kwargs):
-        if url.startswith("https://content-mirror.example"):
-            response = MagicMock()
-            response.status_code = 200
-            response.json.side_effect = ValueError("not json")
-            return response
-        return _response(
-            payload={
-                "success": 1,
-                "user": {"id": "1", "remix_userkey": "key", "downloads_today": 0, "downloads_limit": 10},
-            }
-        )
-
+def test_no_implicit_login_fallback():
     session = MagicMock()
-    session.request.side_effect = post
-    client = ZlibClient(["https://content-mirror.example"], session=session)
-    account = ZlibAccount(email="a@example.com", password="pw")
+    session.request.return_value = _response()
+    session.request.return_value.json.side_effect = ValueError("HTML")
+    client = ZlibClient(["https://API.example:443/", "https://api.example"], session=session)
+    with pytest.raises(ZlibUnavailableError):
+        client.login(ZlibAccount("a@example.com", "pw"))
+    session.request.assert_called_once()
+    assert session.request.call_args.args[1] == "https://api.example/eapi/user/login"
 
-    zlib_session = client.login(account)
-    assert zlib_session.user_id == "1"
-    assert zlib_session.base_url == "https://fallback.example"
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        "",
+        "http://api.example",
+        "api.example",
+        "https://",
+        "https://user:pw@api.example",
+        "https://api.example/path",
+        "https://api.example//",
+        "https://api.example?",
+        "https://api.example#secret",
+        "https://api.example:65536",
+        "https://api.example:0",
+        "https://api.example\\@other.example",
+        "https://api.exa\nmple",
+        "https://[::1",
+        "https://api%2eexample",
+        "https://api.example?token=secret",
+    ],
+)
+def test_invalid_origins_never_receive_requests(base, monkeypatch):
+    session = MagicMock()
+    monkeypatch.setattr(api.requests, "Session", session)
+    assert api.check_mirror(base)
+    session.assert_not_called()
+    with pytest.raises(ZlibUnavailableError):
+        ZlibClient([base], session=session).login(ZlibAccount("a@example.com", "pw"))
+    session.request.assert_not_called()
 
 
-def test_fallback_hosts_are_only_tried_after_configured_mirrors(monkeypatch):
-    monkeypatch.setattr(api, "_FALLBACK_API_HOSTS", ("https://fallback.example",))
-    client = ZlibClient(["https://mirror-one.example", "https://mirror-two.example"])
-    assert client._base_urls == [
-        "https://mirror-one.example",
-        "https://mirror-two.example",
-        "https://fallback.example",
+@pytest.mark.parametrize("status", [200, 400, 401, 403, 422])
+def test_login_rejection_is_terminal(status):
+    session = MagicMock()
+    session.request.return_value = _response(status, {"success": 0, "error": "Bad password"})
+    client = ZlibClient(["https://a.example", "https://b.example"], session=session)
+    with pytest.raises(ZlibAuthError):
+        client.login(ZlibAccount("a@example.com", "pw"))
+    session.request.assert_called_once()
+
+
+def test_failover_only_between_explicit_origins_with_no_redirects():
+    session = MagicMock()
+    session.request.side_effect = [
+        requests.Timeout(),
+        _response(307),
+        _response(payload={"success": 1}),
+        _response(payload={"success": 1, "user": {"id": "1", "remix_userkey": "key"}}),
+        _response(302),
+        _response(500),
+        _response(payload={"books": {}}),
+        _response(payload={"success": 1, "books": []}),
     ]
+    origins = [f"https://{letter}.example" for letter in "abcd"]
+    client = ZlibClient(origins, session=session)
+    auth = client.login(ZlibAccount("a@example.com", "pw"))
+    assert auth.base_url == origins[3]
+    auth.base_url = "https://unapproved.example"
+    assert client.search("dune", auth=auth) == []
+    assert auth.base_url == origins[3]
+    calls = session.request.call_args_list
+    assert [call.args[1] for call in calls] == [
+        f"{origin}/eapi/{path}" for path in ("user/login", "book/search") for origin in origins
+    ]
+    assert all(call.kwargs["allow_redirects"] is False for call in calls)
 
 
-def test_fallback_host_already_configured_is_not_duplicated(monkeypatch):
-    monkeypatch.setattr(api, "_FALLBACK_API_HOSTS", ("https://mirror-one.example",))
-    client = ZlibClient(["https://mirror-one.example"])
-    assert client._base_urls == ["https://mirror-one.example"]
+@pytest.mark.parametrize(
+    "reply, expected",
+    [
+        (_response(payload={"success": 1}), None),
+        (_response(302), "HTTP 302"),
+        (_response(payload={"success": 0, "error": "secret"}), "Unexpected API response"),
+        (_response(payload={}), "Unexpected API response"),
+        (requests.Timeout("secret"), "API connection failed"),
+    ],
+)
+def test_mirror_check_is_isolated_and_safe(monkeypatch, reply, expected):
+    http = MagicMock()
+    http.__enter__.return_value = http
+    http.get.side_effect = [reply]
+    monkeypatch.setattr(api.requests, "Session", lambda: http)
+    assert api.check_mirror("https://api.example:8443/") == expected
+    assert http.trust_env is False
+    assert http.get.call_args.args == ("https://api.example:8443/eapi/info",)
+    kwargs = http.get.call_args.kwargs
+    assert kwargs["allow_redirects"] is False
+    assert max(kwargs["timeout"]) <= 5
+    assert set(kwargs) == {"headers", "allow_redirects", "timeout"}
+    assert set(kwargs["headers"]) == {"User-Agent", "Accept"}
 
 
 def test_search_raises_instead_of_silently_returning_empty_on_access_denied():
@@ -327,7 +379,7 @@ def test_search_raises_instead_of_silently_returning_empty_on_access_denied():
     an empty result list that looks like 'no matches'."""
     session = MagicMock()
     session.request.return_value = _response(
-        payload={"success": 0, "error": "Access denied"}
+        payload={"success": 0, "error": "Access denied", "books": []}
     )
     client = ZlibClient(["https://mirror.example"], session=session)
 

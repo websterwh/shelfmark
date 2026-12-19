@@ -2,6 +2,9 @@
 
 from unittest.mock import patch
 
+import pytest
+
+from shelfmark.release_sources import SourceUnavailableError
 from shelfmark.release_sources.libgen import scraper
 from tests.libgen import sample_html as html
 
@@ -111,6 +114,49 @@ def test_search_libgen_falls_through_dead_mirror():
     assert len(calls) == 2  # dead mirror tried first, then the live one
 
 
-def test_search_libgen_all_mirrors_dead_returns_empty():
-    with patch.object(scraper, "fetch_page", return_value=None):
-        assert scraper.search_libgen("q", ["https://a", "https://b"], max_results=25) == []
+def test_search_libgen_unrecognized_page_falls_through_but_empty_table_stops():
+    with patch.object(
+        scraper, "fetch_page", side_effect=[html.NO_TABLE_HTML, html.EMPTY_TABLE_HTML]
+    ) as fetch:
+        assert (
+            scraper.search_libgen("q", ["https://a", "https://b", "https://c"], max_results=25)
+            == []
+        )
+    assert [call.args[0] for call in fetch.call_args_list] == [
+        "https://a/index.php?req=q&res=25",
+        "https://b/index.php?req=q&res=25",
+    ]
+
+
+def test_search_libgen_all_mirrors_failed_raises_unavailable():
+    with (
+        patch.object(scraper, "fetch_page", side_effect=[None, html.NO_TABLE_HTML]),
+        pytest.raises(SourceUnavailableError, match="Libgen") as exc,
+    ):
+        scraper.search_libgen("private", ["https://a", "https://b"], max_results=25)
+    assert "private" not in str(exc.value)
+    assert "https://" not in str(exc.value)
+
+
+@pytest.mark.parametrize("page", [html.SEARCH_HTML, html.EMPTY_TABLE_HTML])
+def test_check_mirror_accepts_valid_table(page):
+    with patch.object(scraper, "fetch_page", return_value=page) as fetch:
+        assert scraper.check_mirror("https://mirror.example/") is None
+    fetch.assert_called_once_with("https://mirror.example/index.php?req=history&res=25", (3, 5))
+
+
+@pytest.mark.parametrize("page", [None, html.NO_TABLE_HTML])
+def test_check_mirror_reports_unavailable(page):
+    with patch.object(scraper, "fetch_page", return_value=page):
+        reason = scraper.check_mirror("https://mirror.example")
+    assert reason and "mirror.example" not in reason
+
+
+@pytest.mark.parametrize(
+    "base", ["https://user:secret@example.org", "https://example.org?key=secret", "https://["]
+)
+def test_check_mirror_rejects_invalid_or_private_urls(base):
+    with patch.object(scraper, "fetch_page") as fetch:
+        reason = scraper.check_mirror(base)
+    assert reason and "secret" not in reason
+    fetch.assert_not_called()

@@ -1,6 +1,6 @@
 """Z-Library settings registration.
 
-Z-Library requires a logged-in account to download a file (search alone does not). The
+Z-Library requires a logged-in account for search and downloads. The
 account table takes one or more email/password rows; when more than one is configured,
 downloads rotate to the next account as soon as the active one reports its daily
 download limit reached, instead of failing the whole source for the rest of the day.
@@ -81,7 +81,7 @@ def zlib_config_settings() -> list[SettingsField]:
             key="ZLIB_SEARCH_ENABLED",
             label="Enable Z-Library Search",
             description=(
-                "Search Z-Library's own catalogue directly, using the mirror configured "
+                "Search Z-Library's own catalogue directly, using the mirror(s) configured "
                 "under Mirrors -> Z-Library. Downloading a file requires a logged-in "
                 "Z-Library account below."
             ),
