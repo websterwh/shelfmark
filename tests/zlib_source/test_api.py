@@ -35,6 +35,13 @@ def _isolated_state_path(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "_store", None)
 
 
+@pytest.fixture(autouse=True)
+def _no_fallback_hosts(monkeypatch):
+    """Most tests exercise only the configured mirror(s); the dedicated fallback
+    tests below re-enable the real fallback host list explicitly."""
+    monkeypatch.setattr(api, "_FALLBACK_API_HOSTS", ())
+
+
 def test_parse_accounts_skips_incomplete_and_duplicate_rows():
     raw = [
         {"email": "a@example.com", "password": "pw1"},
@@ -241,3 +248,48 @@ def test_download_link_returns_absolute_url():
     url, base_url = client.download_link(account, "1", "hash")
     assert url == "https://mirror.example/dl/abc123"
     assert base_url == "https://mirror.example"
+
+
+def test_falls_back_to_known_api_host_when_configured_mirror_is_content_only(monkeypatch):
+    """Reproduces the real-world bug: a configured mirror that answers 200 with an
+    HTML/JS shell on every path (including /eapi) instead of JSON. The client must
+    fall through to a known-working API host rather than giving up."""
+    monkeypatch.setattr(api, "_FALLBACK_API_HOSTS", ("https://fallback.example",))
+
+    def post(method, url, **kwargs):
+        if url.startswith("https://content-mirror.example"):
+            response = MagicMock()
+            response.status_code = 200
+            response.json.side_effect = ValueError("not json")
+            return response
+        return _response(
+            payload={
+                "success": 1,
+                "user": {"id": "1", "remix_userkey": "key", "downloads_today": 0, "downloads_limit": 10},
+            }
+        )
+
+    session = MagicMock()
+    session.request.side_effect = post
+    client = ZlibClient(["https://content-mirror.example"], session=session)
+    account = ZlibAccount(email="a@example.com", password="pw")
+
+    zlib_session = client.login(account)
+    assert zlib_session.user_id == "1"
+    assert zlib_session.base_url == "https://fallback.example"
+
+
+def test_fallback_hosts_are_only_tried_after_configured_mirrors(monkeypatch):
+    monkeypatch.setattr(api, "_FALLBACK_API_HOSTS", ("https://fallback.example",))
+    client = ZlibClient(["https://mirror-one.example", "https://mirror-two.example"])
+    assert client._base_urls == [
+        "https://mirror-one.example",
+        "https://mirror-two.example",
+        "https://fallback.example",
+    ]
+
+
+def test_fallback_host_already_configured_is_not_duplicated(monkeypatch):
+    monkeypatch.setattr(api, "_FALLBACK_API_HOSTS", ("https://mirror-one.example",))
+    client = ZlibClient(["https://mirror-one.example"])
+    assert client._base_urls == ["https://mirror-one.example"]

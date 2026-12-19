@@ -7,9 +7,12 @@ the moment one reports its daily download limit has been reached. Exhaustion is 
 to disk (keyed by email + UTC date) so a restart does not retry an account the site
 already turned down today.
 
-The HTTP surface mirrors Z-Library's own JSON API (``/eapi/...``), reached through the
-mirror URLs configured under Settings -> Mirrors -> Z-Library. Those same mirrors answer
-both the JSON API and the HTML site, so no separate "API host" setting is needed.
+The HTTP surface mirrors Z-Library's own JSON API (``/eapi/...``). The configured mirror
+under Settings -> Mirrors -> Z-Library is tried first, but not every mirror a user might
+reasonably bookmark answers ``/eapi`` directly - some are content-only domains that sit
+behind a browser check and return an HTML/JS shell on every path, API included. A small
+built-in list of known API-answering hosts is tried as a fallback so login/search/download
+still work against those, without requiring a separate "API host" setting.
 """
 
 from __future__ import annotations
@@ -38,6 +41,19 @@ _TIMEOUT = (10, 30)
 # API itself rejected the request" - worth trying the next configured mirror for.
 _WALL_STATUSES = frozenset({403, 503, 513, 517})
 _RATE_LIMIT_STATUS = 429
+# Tried after the user's configured mirror(s), in order, only when those did not answer
+# JSON. These are gateway hosts that are known to serve Z-Library's /eapi directly
+# rather than sitting behind the browser check its content mirrors use. A user's
+# bookmarked mirror is content-facing more often than not, so this fallback is what
+# makes login/search/download work without asking them to find and configure a
+# separate API host themselves.
+_FALLBACK_API_HOSTS = (
+    "https://zlib.li",
+    "https://z-lib.bz",
+    "https://z-library.ec",
+    "https://article.sk",
+    "https://articles.sk",
+)
 
 
 class ZlibError(Exception):
@@ -252,7 +268,13 @@ class ZlibClient:
     """
 
     def __init__(self, base_urls: list[str], *, session: requests.Session | None = None) -> None:
-        self._base_urls = [url.rstrip("/") for url in base_urls if url]
+        configured = [url.rstrip("/") for url in base_urls if url]
+        # The configured mirror(s) are tried first since that is what the user picked;
+        # the known API gateways are appended as a fallback for when the configured
+        # mirror turns out to be content-only (see module docstring).
+        self._base_urls = configured + [
+            host for host in _FALLBACK_API_HOSTS if host not in configured
+        ]
         self._http = session or requests.Session()
         self._sessions: dict[str, _ZlibSession] = {}
 
@@ -263,7 +285,9 @@ class ZlibClient:
         *,
         auth: _ZlibSession | None = None,
         data: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], str]:
+        """Return ``(payload, base_url)`` - callers that cache a session need to know
+        which base actually answered, not just the first configured one."""
         if not self._base_urls:
             msg = "No Z-Library mirror is configured"
             raise ZlibUnavailableError(msg)
@@ -317,12 +341,11 @@ class ZlibClient:
                 errors.append(f"{base}: unexpected response shape")
                 continue
 
-            if auth is None or base == auth.base_url:
-                return payload
-            # A fresh base answered for an authenticated request whose pinned base
-            # failed - the caller still needs the pin to stay with what actually works.
-            auth.base_url = base
-            return payload
+            if auth is not None and base != auth.base_url:
+                # A fresh base answered for an authenticated request whose pinned base
+                # failed - the caller still needs the pin to stay with what actually works.
+                auth.base_url = base
+            return payload, base
 
         msg = "Every configured Z-Library mirror failed: " + "; ".join(errors)
         raise ZlibUnavailableError(msg)
@@ -333,7 +356,7 @@ class ZlibClient:
         if cached is not None:
             return cached
 
-        payload = self._request(
+        payload, answered_base = self._request(
             "POST", "/eapi/user/login", data={"email": account.email, "password": account.password}
         )
         user = payload.get("user") if isinstance(payload.get("user"), dict) else None
@@ -359,7 +382,7 @@ class ZlibClient:
 
         zlib_session = _ZlibSession(
             account=account,
-            base_url=self._base_urls[0],
+            base_url=answered_base,
             user_id=user_id,
             user_key=user_key,
             downloads_left=downloads_left,
@@ -376,7 +399,7 @@ class ZlibClient:
 
     def search(self, query: str, *, limit: int = 25) -> list[ZlibBook]:
         """Search the Z-Library catalogue. Works without a logged-in account."""
-        payload = self._request(
+        payload, _ = self._request(
             "POST", "/eapi/book/search", data={"message": query, "page": 1, "limit": limit}
         )
         raw_books = payload.get("books")
@@ -398,7 +421,7 @@ class ZlibClient:
         the account exhausted and try the next one.
         """
         session = self.login(account)
-        payload = self._request("GET", f"/eapi/book/{book_id}/{book_hash}/file", auth=session)
+        payload, _ = self._request("GET", f"/eapi/book/{book_id}/{book_hash}/file", auth=session)
         file_info = payload.get("file") if isinstance(payload.get("file"), dict) else {}
 
         if file_info.get("allowDownload") is False:
