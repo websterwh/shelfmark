@@ -25,10 +25,14 @@ from shelfmark.release_sources import (
     register_source,
 )
 from shelfmark.release_sources.zlib.api import (
+    ZlibAuthError,
     ZlibBook,
     ZlibClient,
     ZlibError,
+    ZlibQuotaExceededError,
+    ZlibSession,
     ZlibUnavailableError,
+    available_accounts,
     parse_accounts,
 )
 
@@ -116,10 +120,14 @@ class ZlibSource(ReleaseSource):
         )
         client = ZlibClient(mirrors.get_zlib_mirrors())
 
+        # Z-Library denies anonymous search, so search through a logged-in account,
+        # rotating to the next one exactly as downloads do.
+        session = self._login(client)
+
         for query in queries:
             logger.info("Searching Z-Library for: %s", query)
             try:
-                books = client.search(query, limit=max_results)
+                books = client.search(query, limit=max_results, auth=session)
             except ZlibUnavailableError as exc:
                 raise SourceUnavailableError(str(exc)) from exc
             except ZlibError as exc:
@@ -128,6 +136,29 @@ class ZlibSource(ReleaseSource):
             if books:
                 return [self._book_to_release(b) for b in books]
         return []
+
+    def _login(self, client: ZlibClient) -> ZlibSession:
+        """Return a logged-in session from the first usable configured account."""
+        accounts = parse_accounts(config.get("ZLIB_ACCOUNTS", []))
+        candidates = available_accounts(accounts)
+        if not candidates:
+            msg = "Every Z-Library account has reached its daily limit"
+            raise SourceUnavailableError(msg)
+
+        for account in candidates:
+            try:
+                return client.login(account)
+            except ZlibQuotaExceededError:
+                logger.info("Z-Library account %s is quota-exhausted, rotating", account.email)
+                continue
+            except ZlibAuthError as exc:
+                logger.warning("Z-Library login failed for %s: %s", account.email, exc)
+                continue
+            except ZlibUnavailableError as exc:
+                raise SourceUnavailableError(str(exc)) from exc
+
+        msg = "No Z-Library account could be authenticated"
+        raise SourceUnavailableError(msg)
 
     def _book_to_release(self, book: ZlibBook) -> Release:
         """Normalize a Z-Library API book into a Release.

@@ -1,8 +1,9 @@
 """Tests for ZlibSource: availability gating (enabled + mirror + account) and normalization."""
 
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
-from shelfmark.release_sources.zlib.api import ZlibBook
+from shelfmark.release_sources.zlib.api import ZlibBook, ZlibQuotaExceededError
 from shelfmark.release_sources.zlib.source import ZlibSource
 
 
@@ -94,3 +95,90 @@ def test_search_returns_empty_when_unavailable():
 
 def test_search_returns_empty_for_non_ebook_content_type():
     assert ZlibSource().search(book=None, plan=None, content_type="audiobook") == []
+
+
+def _book():
+    return ZlibBook(
+        id="1",
+        hash="h",
+        title="Dune",
+        authors=["Frank Herbert"],
+        year=None,
+        language=None,
+        extension="epub",
+        filesize=None,
+        publisher=None,
+        cover=None,
+        description=None,
+    )
+
+
+def test_search_logs_in_and_searches_with_an_authenticated_session():
+    """Z-Library denies anonymous search, so the source must log in first and pass
+    the resulting session through to ``client.search``."""
+    source = ZlibSource()
+    session = object()
+    client = MagicMock()
+    client.login.return_value = session
+    client.search.return_value = [_book()]
+
+    with (
+        _patched_config(
+            {
+                "ZLIB_SEARCH_ENABLED": True,
+                "ZLIB_ACCOUNTS": [{"email": "a@example.com", "password": "pw"}],
+                "ZLIB_SEARCH_MAX_RESULTS": 5,
+            }
+        ),
+        patch(
+            "shelfmark.release_sources.zlib.source.mirrors.has_zlib_mirror_configuration",
+            return_value=True,
+        ),
+        patch(
+            "shelfmark.release_sources.zlib.source.mirrors.get_zlib_mirrors",
+            return_value=["https://mirror.example"],
+        ),
+        patch("shelfmark.release_sources.zlib.source.ZlibClient", return_value=client),
+        patch("shelfmark.release_sources.zlib.source.available_accounts", side_effect=lambda a: a),
+    ):
+        releases = source.search(
+            book=MagicMock(), plan=SimpleNamespace(manual_query="dune", title_variants=[])
+        )
+
+    assert [release.title for release in releases] == ["Dune"]
+    client.login.assert_called_once()
+    assert client.search.call_args.kwargs["auth"] is session
+
+
+def test_search_rotates_past_a_quota_exhausted_account():
+    source = ZlibSource()
+    session = object()
+    client = MagicMock()
+    client.login.side_effect = [ZlibQuotaExceededError("limit"), session]
+    client.search.return_value = [_book()]
+    accounts = [
+        {"email": "a@example.com", "password": "pw"},
+        {"email": "b@example.com", "password": "pw"},
+    ]
+
+    with (
+        _patched_config(
+            {"ZLIB_SEARCH_ENABLED": True, "ZLIB_ACCOUNTS": accounts, "ZLIB_SEARCH_MAX_RESULTS": 5}
+        ),
+        patch(
+            "shelfmark.release_sources.zlib.source.mirrors.has_zlib_mirror_configuration",
+            return_value=True,
+        ),
+        patch(
+            "shelfmark.release_sources.zlib.source.mirrors.get_zlib_mirrors",
+            return_value=["https://mirror.example"],
+        ),
+        patch("shelfmark.release_sources.zlib.source.ZlibClient", return_value=client),
+        patch("shelfmark.release_sources.zlib.source.available_accounts", side_effect=lambda a: a),
+    ):
+        releases = source.search(
+            book=MagicMock(), plan=SimpleNamespace(manual_query="dune", title_variants=[])
+        )
+
+    assert len(releases) == 1
+    assert client.login.call_count == 2

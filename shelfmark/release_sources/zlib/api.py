@@ -98,7 +98,7 @@ class ZlibBook:
 
 
 @dataclass
-class _ZlibSession:
+class ZlibSession:
     account: ZlibAccount
     base_url: str
     user_id: str
@@ -276,14 +276,14 @@ class ZlibClient:
             host for host in _FALLBACK_API_HOSTS if host not in configured
         ]
         self._http = session or requests.Session()
-        self._sessions: dict[str, _ZlibSession] = {}
+        self._sessions: dict[str, ZlibSession] = {}
 
     def _request(
         self,
         method: str,
         path: str,
         *,
-        auth: _ZlibSession | None = None,
+        auth: ZlibSession | None = None,
         data: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], str]:
         """Return ``(payload, base_url)`` - callers that cache a session need to know
@@ -350,7 +350,7 @@ class ZlibClient:
         msg = "Every configured Z-Library mirror failed: " + "; ".join(errors)
         raise ZlibUnavailableError(msg)
 
-    def login(self, account: ZlibAccount) -> _ZlibSession:
+    def login(self, account: ZlibAccount) -> ZlibSession:
         """Log in ``account``, caching the session for the life of this client."""
         cached = self._sessions.get(account.email.lower())
         if cached is not None:
@@ -380,7 +380,7 @@ class ZlibClient:
             else None
         )
 
-        zlib_session = _ZlibSession(
+        zlib_session = ZlibSession(
             account=account,
             base_url=answered_base,
             user_id=user_id,
@@ -397,14 +397,26 @@ class ZlibClient:
 
         return zlib_session
 
-    def search(self, query: str, *, limit: int = 25) -> list[ZlibBook]:
-        """Search the Z-Library catalogue. Works without a logged-in account."""
+    def search(
+        self, query: str, *, limit: int = 25, auth: ZlibSession | None = None
+    ) -> list[ZlibBook]:
+        """Search the Z-Library catalogue.
+
+        Z-Library denies anonymous search (``{"success": 0, "error": "Access denied"}``),
+        so ``auth`` should carry a logged-in session; pass one whenever an account is
+        configured. A response without a ``books`` list is raised as ``ZlibError`` so a
+        broken/denied search is visible instead of looking like "no matches".
+        """
         payload, _ = self._request(
-            "POST", "/eapi/book/search", data={"message": query, "page": 1, "limit": limit}
+            "POST",
+            "/eapi/book/search",
+            auth=auth,
+            data={"message": query, "page": 1, "limit": limit},
         )
         raw_books = payload.get("books")
         if not isinstance(raw_books, list):
-            return []
+            message = str(payload.get("error") or "Z-Library search returned no book list")
+            raise ZlibError(message)
         books: list[ZlibBook] = []
         for raw in raw_books:
             if isinstance(raw, dict):

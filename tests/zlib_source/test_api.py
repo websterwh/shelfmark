@@ -9,6 +9,7 @@ from shelfmark.release_sources.zlib.api import (
     ZlibAccount,
     ZlibAuthError,
     ZlibClient,
+    ZlibError,
     ZlibQuotaExceededError,
     ZlibUnavailableError,
     available_accounts,
@@ -293,3 +294,45 @@ def test_fallback_host_already_configured_is_not_duplicated(monkeypatch):
     monkeypatch.setattr(api, "_FALLBACK_API_HOSTS", ("https://mirror-one.example",))
     client = ZlibClient(["https://mirror-one.example"])
     assert client._base_urls == ["https://mirror-one.example"]
+
+
+def test_search_raises_instead_of_silently_returning_empty_on_access_denied():
+    """Anonymous search is denied by Z-Library. That must surface as an error, not as
+    an empty result list that looks like 'no matches'."""
+    session = MagicMock()
+    session.request.return_value = _response(
+        payload={"success": 0, "error": "Access denied"}
+    )
+    client = ZlibClient(["https://mirror.example"], session=session)
+
+    with pytest.raises(ZlibError, match="Access denied"):
+        client.search("harry potter")
+
+
+def test_search_returns_empty_list_for_a_genuine_zero_result_response():
+    session = MagicMock()
+    session.request.return_value = _response(
+        payload={"success": 1, "books": [], "exactBooksCount": 0}
+    )
+    client = ZlibClient(["https://mirror.example"], session=session)
+    assert client.search("nothing matches this") == []
+
+
+def test_search_sends_the_authenticated_session_headers():
+    session = MagicMock()
+    session.request.return_value = _response(payload={"success": 1, "books": []})
+    client = ZlibClient(["https://mirror.example"], session=session)
+
+    auth = api.ZlibSession(
+        account=ZlibAccount(email="a@example.com", password="pw"),
+        base_url="https://mirror.example",
+        user_id="42",
+        user_key="secret",
+        downloads_left=5,
+        downloads_limit=10,
+    )
+    client.search("dune", auth=auth)
+
+    kwargs = session.request.call_args.kwargs
+    assert kwargs["headers"]["remix-userid"] == "42"
+    assert kwargs["headers"]["remix-userkey"] == "secret"
