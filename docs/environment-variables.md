@@ -22,6 +22,8 @@ This document lists all configuration options that can be set via environment va
 - [AudiobookBay](#audiobookbay)
 - [Libgen Search](#libgen-search)
 - [Webshare.cz](#websharecz)
+- [Z-Library](#z-library)
+- [Welib](#welib)
 - [IRC](#irc)
 - [Download Clients](#download-clients)
 - [Metadata Providers](#metadata-providers)
@@ -2213,6 +2215,78 @@ Maximum number of files to request per search (1-200). Results are then filtered
 - **Type:** number
 - **Default:** `50`
 - **Constraints:** min: 1, max: 200
+
+</details>
+
+## Z-Library
+
+| Variable | Description | Type | Default |
+|----------|-------------|------|---------|
+| `ZLIB_SEARCH_ENABLED` | Search Z-Library's own catalogue directly, using the mirror configured under Mirrors -> Z-Library. Downloading a file requires a logged-in Z-Library account below. | boolean | `false` |
+| `ZLIB_ACCOUNTS` | Z-Library accounts to log in with. Adding more than one lets downloads automatically rotate to the next account once the active one reports its daily download limit reached, instead of stopping for the rest of the day. | string | _empty list_ |
+| `ZLIB_SEARCH_MAX_RESULTS` | Maximum number of results to request per search (1-50). | number | `25` |
+
+<details>
+<summary>Detailed descriptions</summary>
+
+#### `ZLIB_SEARCH_ENABLED`
+
+**Enable Z-Library Search**
+
+Search Z-Library's own catalogue directly, using the mirror configured under Mirrors -> Z-Library. Downloading a file requires a logged-in Z-Library account below.
+
+- **Type:** boolean
+- **Default:** `false`
+
+#### `ZLIB_ACCOUNTS`
+
+**Accounts**
+
+Z-Library accounts to log in with. Adding more than one lets downloads automatically rotate to the next account once the active one reports its daily download limit reached, instead of stopping for the rest of the day.
+
+- **Type:** string
+- **Default:** _empty list_
+
+#### `ZLIB_SEARCH_MAX_RESULTS`
+
+**Max Results**
+
+Maximum number of results to request per search (1-50).
+
+- **Type:** number
+- **Default:** `25`
+- **Constraints:** min: 1, max: 50
+
+</details>
+
+## Welib
+
+| Variable | Description | Type | Default |
+|----------|-------------|------|---------|
+| `WELIB_SEARCH_ENABLED` | Search the Welib catalogue directly, independent of Anna's Archive. No account is required - uses the Welib mirror configured under Mirrors for both search and download. | boolean | `false` |
+| `WELIB_SEARCH_MAX_RESULTS` | Maximum number of results to request per search (1-100). | number | `25` |
+
+<details>
+<summary>Detailed descriptions</summary>
+
+#### `WELIB_SEARCH_ENABLED`
+
+**Enable Welib Search**
+
+Search the Welib catalogue directly, independent of Anna's Archive. No account is required - uses the Welib mirror configured under Mirrors for both search and download.
+
+- **Type:** boolean
+- **Default:** `false`
+
+#### `WELIB_SEARCH_MAX_RESULTS`
+
+**Max Results**
+
+Maximum number of results to request per search (1-100).
+
+- **Type:** number
+- **Default:** `25`
+- **Constraints:** min: 1, max: 100
 
 </details>
 
