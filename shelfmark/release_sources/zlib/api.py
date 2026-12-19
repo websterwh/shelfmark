@@ -350,10 +350,19 @@ class ZlibClient:
         msg = "Every configured Z-Library mirror failed: " + "; ".join(errors)
         raise ZlibUnavailableError(msg)
 
-    def login(self, account: ZlibAccount) -> ZlibSession:
-        """Log in ``account``, caching the session for the life of this client."""
+    def login(self, account: ZlibAccount, *, require_quota: bool = True) -> ZlibSession:
+        """Log in ``account``, caching the session for the life of this client.
+
+        ``require_quota=False`` is for callers that only need an authenticated session
+        (search does not consume download quota and must keep working once an account
+        has spent its daily downloads). It still records the exhausted state, but does
+        not raise ``ZlibQuotaExceededError``.
+        """
         cached = self._sessions.get(account.email.lower())
         if cached is not None:
+            if require_quota and cached.downloads_left == 0:
+                msg = f"{account.email} has no downloads left today"
+                raise ZlibQuotaExceededError(msg)
             return cached
 
         payload, answered_base = self._request(
@@ -392,8 +401,9 @@ class ZlibClient:
 
         if downloads_left == 0:
             mark_account_exhausted(account.email)
-            msg = f"{account.email} has no downloads left today"
-            raise ZlibQuotaExceededError(msg)
+            if require_quota:
+                msg = f"{account.email} has no downloads left today"
+                raise ZlibQuotaExceededError(msg)
 
         return zlib_session
 

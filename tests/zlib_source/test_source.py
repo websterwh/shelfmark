@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from shelfmark.release_sources.zlib.api import ZlibBook, ZlibQuotaExceededError
+from shelfmark.release_sources.zlib.api import ZlibAuthError, ZlibBook
 from shelfmark.release_sources.zlib.source import ZlibSource
 
 
@@ -139,7 +139,6 @@ def test_search_logs_in_and_searches_with_an_authenticated_session():
             return_value=["https://mirror.example"],
         ),
         patch("shelfmark.release_sources.zlib.source.ZlibClient", return_value=client),
-        patch("shelfmark.release_sources.zlib.source.available_accounts", side_effect=lambda a: a),
     ):
         releases = source.search(
             book=MagicMock(), plan=SimpleNamespace(manual_query="dune", title_variants=[])
@@ -147,14 +146,15 @@ def test_search_logs_in_and_searches_with_an_authenticated_session():
 
     assert [release.title for release in releases] == ["Dune"]
     client.login.assert_called_once()
+    assert client.login.call_args.kwargs["require_quota"] is False
     assert client.search.call_args.kwargs["auth"] is session
 
 
-def test_search_rotates_past_a_quota_exhausted_account():
+def test_search_rotates_past_an_account_that_fails_authentication():
     source = ZlibSource()
     session = object()
     client = MagicMock()
-    client.login.side_effect = [ZlibQuotaExceededError("limit"), session]
+    client.login.side_effect = [ZlibAuthError("bad password"), session]
     client.search.return_value = [_book()]
     accounts = [
         {"email": "a@example.com", "password": "pw"},
@@ -174,7 +174,6 @@ def test_search_rotates_past_a_quota_exhausted_account():
             return_value=["https://mirror.example"],
         ),
         patch("shelfmark.release_sources.zlib.source.ZlibClient", return_value=client),
-        patch("shelfmark.release_sources.zlib.source.available_accounts", side_effect=lambda a: a),
     ):
         releases = source.search(
             book=MagicMock(), plan=SimpleNamespace(manual_query="dune", title_variants=[])

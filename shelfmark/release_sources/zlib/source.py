@@ -29,10 +29,8 @@ from shelfmark.release_sources.zlib.api import (
     ZlibBook,
     ZlibClient,
     ZlibError,
-    ZlibQuotaExceededError,
     ZlibSession,
     ZlibUnavailableError,
-    available_accounts,
     parse_accounts,
 )
 
@@ -138,19 +136,19 @@ class ZlibSource(ReleaseSource):
         return []
 
     def _login(self, client: ZlibClient) -> ZlibSession:
-        """Return a logged-in session from the first usable configured account."""
+        """Return a logged-in session from any configured account.
+
+        Search does not consume download quota, so an account with zero downloads left
+        is still usable here - only accounts that fail authentication are skipped.
+        """
         accounts = parse_accounts(config.get("ZLIB_ACCOUNTS", []))
-        candidates = available_accounts(accounts)
-        if not candidates:
-            msg = "Every Z-Library account has reached its daily limit"
+        if not accounts:
+            msg = "No Z-Library account is configured"
             raise SourceUnavailableError(msg)
 
-        for account in candidates:
+        for account in accounts:
             try:
-                return client.login(account)
-            except ZlibQuotaExceededError:
-                logger.info("Z-Library account %s is quota-exhausted, rotating", account.email)
-                continue
+                return client.login(account, require_quota=False)
             except ZlibAuthError as exc:
                 logger.warning("Z-Library login failed for %s: %s", account.email, exc)
                 continue

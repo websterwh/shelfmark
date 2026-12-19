@@ -114,6 +114,32 @@ def test_login_success_caches_session_and_parses_quota():
     assert session.request.call_count == 1
 
 
+def test_login_with_require_quota_false_returns_session_even_at_zero_downloads():
+    session = MagicMock()
+    session.request.return_value = _response(
+        payload={
+            "success": 1,
+            "user": {
+                "id": "1",
+                "remix_userkey": "key",
+                "downloads_today": 10,
+                "downloads_limit": 10,
+            },
+        }
+    )
+    client = ZlibClient(["https://mirror.example"], session=session)
+    account = ZlibAccount(email="a@example.com", password="pw")
+
+    zlib_session = client.login(account, require_quota=False)
+    assert zlib_session.downloads_left == 0
+    # Still recorded as exhausted for download purposes.
+    assert is_account_exhausted("a@example.com") is True
+
+    # A later default (download) login must not silently succeed from the cached session.
+    with pytest.raises(ZlibQuotaExceededError):
+        client.login(account)
+
+
 def test_login_with_no_quota_left_marks_exhausted_and_raises():
     session = MagicMock()
     session.request.return_value = _response(
