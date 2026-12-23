@@ -173,6 +173,14 @@ class ZlibSource(ReleaseSource):
                 "author": ", ".join(book.authors) if book.authors else None,
                 "year": book.year,
                 "publisher": book.publisher,
+                "scores": [
+                    f"{label} {score:g}/5"
+                    for label, score in (
+                        ("Quality", book.quality_score),
+                        ("Interest", book.interest_score),
+                    )
+                    if score is not None
+                ],
                 "id": book.id,
                 "hash": book.hash,
             },
@@ -183,7 +191,7 @@ class ZlibSource(ReleaseSource):
         return True
 
     def get_column_config(self) -> ReleaseColumnConfig:
-        """Language, format and size badges - same layout as Libgen/Direct Download."""
+        """Show Z-Library scores alongside the standard release details."""
         return ReleaseColumnConfig(
             columns=[
                 ColumnSchema(
@@ -211,7 +219,16 @@ class ZlibSource(ReleaseSource):
                     align=ColumnAlign.CENTER,
                     width="80px",
                 ),
+                ColumnSchema(
+                    key="extra.scores",
+                    label="Z-Library scores",
+                    render_type=ColumnRenderType.TAGS,
+                    align=ColumnAlign.CENTER,
+                    width="110px",
+                    hide_mobile=False,
+                    fallback="",
+                ),
             ],
-            grid_template="minmax(0,2fr) 60px 80px 80px",
+            grid_template="minmax(0,2fr) 60px 80px 80px 110px",
             supported_filters=["format", "language"],
         )

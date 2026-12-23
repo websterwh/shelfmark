@@ -180,6 +180,27 @@ def test_every_mirror_down_raises_unavailable(monkeypatch):
     assert session.request.call_count == 2
 
 
+@pytest.mark.parametrize(
+    ("scores", "quality", "interest"),
+    [
+        ({}, None, None),
+        ({"qualityScore": 5, "interestScore": "4.25"}, 5.0, 4.25),
+        ({"qualityScore": " 0.1 ", "interestScore": 3.5}, 0.1, 3.5),
+        ({"qualityScore": 0, "interestScore": "5.01"}, None, None),
+        ({"qualityScore": -1, "interestScore": "5"}, None, 5.0),
+        ({"qualityScore": True, "interestScore": False}, None, None),
+        ({"qualityScore": "bad", "interestScore": []}, None, None),
+        ({"qualityScore": "NaN", "interestScore": float("inf")}, None, None),
+        ({"qualityScore": 10**400, "interestScore": "1e400"}, None, None),
+    ],
+)
+def test_book_from_payload_parses_optional_scores(scores, quality, interest):
+    book = api._book_from_payload({"id": "123", "hash": "abc", "title": "Dune", **scores})
+    assert book is not None
+    assert book.quality_score == quality
+    assert book.interest_score == interest
+
+
 def test_search_falls_through_dead_mirror_to_working_one():
     calls = []
 

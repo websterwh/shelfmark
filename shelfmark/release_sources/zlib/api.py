@@ -139,6 +139,8 @@ class ZlibBook:
     publisher: str | None
     cover: str | None
     description: str | None
+    quality_score: float | None = None
+    interest_score: float | None = None
 
 
 @dataclass
@@ -262,6 +264,16 @@ def available_accounts(accounts: list[ZlibAccount]) -> list[ZlibAccount]:
     return [account for account in accounts if not store.is_exhausted_today(account.email)]
 
 
+def _parse_score(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        score = float(value)
+    except ValueError, OverflowError:
+        return None
+    return score if 0 < score <= 5 else None
+
+
 def _book_from_payload(raw: dict[str, Any]) -> ZlibBook | None:
     title = str(raw.get("title") or "").strip()
     book_id = str(raw.get("id") or "").strip()
@@ -300,6 +312,8 @@ def _book_from_payload(raw: dict[str, Any]) -> ZlibBook | None:
         publisher=str(raw.get("publisher")).strip() or None if raw.get("publisher") else None,
         cover=str(cover).strip() or None if cover else None,
         description=str(raw.get("description")).strip() or None if raw.get("description") else None,
+        quality_score=_parse_score(raw.get("qualityScore")),
+        interest_score=_parse_score(raw.get("interestScore")),
     )
 
 

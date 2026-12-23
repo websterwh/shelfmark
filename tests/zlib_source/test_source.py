@@ -1,5 +1,6 @@
 """Tests for ZlibSource: availability gating (enabled + mirror + account) and normalization."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -81,6 +82,20 @@ def test_book_to_release_namespaces_source_id_with_id_and_hash():
     assert release.extra["id"] == "123"
     assert release.extra["hash"] == "abcHash"
     assert release.extra["author"] == "Frank Herbert"
+    assert release.extra["scores"] == []
+
+
+def test_zlib_scores_are_labeled_per_release():
+    source = ZlibSource()
+    book = replace(_book(), quality_score=4.5, interest_score=5)
+    assert source._book_to_release(book).extra["scores"] == ["Quality 4.5/5", "Interest 5/5"]
+    interest_only = replace(book, quality_score=None)
+    assert source._book_to_release(interest_only).extra["scores"] == ["Interest 5/5"]
+
+    column = next(col for col in source.get_column_config().columns if col.key == "extra.scores")
+    assert column.render_type.value == "tags"
+    assert not column.hide_mobile
+    assert column.fallback == ""
 
 
 def test_search_results_are_releases():
